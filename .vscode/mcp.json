@@ -2,25 +2,6 @@
 // VS Code los muestra en «MCP: List Servers» y en el botón de herramientas del chat.
 {
   "servers": {
-    // Teatralia: preguntas de negocio sobre la base de datos, en solo lectura.
-    // Lo arranca VS Code como proceso local (stdio). Necesita las dependencias instaladas:
-    //   npm --prefix teatralia/tools/mcp-teatralia install
-    "teatralia": {
-      "type": "stdio",
-      "command": "node",
-      "args": ["${workspaceFolder}/teatralia/tools/mcp-teatralia/server.ts"],
-      "env": {
-        // La misma base de datos que usa la API (en el Codespace ya está exportada)
-        "DATABASE_URL": "${env:DATABASE_URL}"
-      }
-    },
-
-    // GitHub: issues, pull requests y repositorios de tu cuenta, con el servidor remoto oficial.
-    // La primera vez VS Code te pide iniciar sesión con GitHub (OAuth).
-    "github": {
-      "type": "http",
-      "url": "https://api.githubcopilot.com/mcp/"
-    }
 
     // Alternativa: el mismo servidor de GitHub en local con Docker y un token personal (PAT).
     // Útil si tu organización no permite el remoto. Sustituye la entrada "github" por esta:
