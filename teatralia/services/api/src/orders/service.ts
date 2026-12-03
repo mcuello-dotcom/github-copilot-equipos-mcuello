@@ -4,6 +4,7 @@ import { HttpError } from '../errors.js';
 import { enqueueEmail } from '../queue.js';
 import { createQrToken } from '../tickets/qr.js';
 import { charge } from './payments-client.js';
+import { calcDiscount, validateDiscountCode } from './discounts.js';
 import { calcOrderAmounts, type PricedItem } from './pricing.js';
 
 export type CartItem = { seat_id: string } | { pass_type_id: string; quantity: number };
@@ -13,6 +14,7 @@ export interface CreateOrderInput {
   eventId: string;
   buyerEmail: string;
   items: CartItem[];
+  discountCode?: string;
 }
 
 // Las entradas pendientes de pago bloquean la butaca unos minutos. Pasado ese tiempo se anulan.
@@ -84,15 +86,27 @@ export async function createOrder(input: CreateOrderInput) {
       throw new HttpError(400, (err as Error).message);
     }
 
+    let discountCodeId: string | null = null;
+    let discountCents = 0;
+    if (input.discountCode !== undefined) {
+      const validated = await validateDiscountCode(db, input.tenantId, input.eventId, input.discountCode);
+      discountCodeId = validated.id;
+      discountCents = calcDiscount(amounts.subtotal_cents, validated.rule);
+    }
+    const discountedSubtotal = amounts.subtotal_cents - discountCents;
+    const totalCents = discountedSubtotal + amounts.fee_cents;
+
     const year = new Date().getFullYear();
     const seq = await db.query<{ n: string }>(`SELECT nextval('order_number_seq') AS n`);
     const orderId = `PED-${year}-${String(seq.rows[0]!.n).padStart(4, '0')}`;
 
     await db.query(
-      `INSERT INTO orders (id, tenant_id, event_id, buyer_email, subtotal_cents, fee_cents, total_cents, commission_cents)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      `INSERT INTO orders (id, tenant_id, event_id, buyer_email, subtotal_cents, fee_cents, total_cents,
+                           commission_cents, discount_code_id, discount_cents)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
       [orderId, input.tenantId, input.eventId, input.buyerEmail.toLowerCase(),
-        amounts.subtotal_cents, amounts.fee_cents, amounts.total_cents, amounts.commission_cents],
+        discountedSubtotal, amounts.fee_cents, totalCents, amounts.commission_cents,
+        discountCodeId, discountCents],
     );
     for (let i = 0; i < priced.length; i++) {
       const it = priced[i]!;
@@ -105,7 +119,15 @@ export async function createOrder(input: CreateOrderInput) {
           line.price_cents, line.fee_cents, line.commission_cents],
       );
     }
-    return { id: orderId, status: 'pending', ...amounts, hold_minutes: config.holdMinutes };
+    return {
+      id: orderId,
+      status: 'pending',
+      ...amounts,
+      subtotal_cents: discountedSubtotal,
+      total_cents: totalCents,
+      discount_cents: discountCents,
+      hold_minutes: config.holdMinutes,
+    };
   });
 }
 

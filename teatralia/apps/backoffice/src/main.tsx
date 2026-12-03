@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { admin, session, type Me } from './api.js';
 import { EventEditor } from './EventEditor.js';
 import { Login } from './Login.js';
+import { Discounts } from './discounts.js';
 import { Cases, Dashboard, OrderSearch, OrderView } from './operations.js';
 import { Domains, Email, Events, Orders } from './sections.js';
 
@@ -20,6 +21,7 @@ const NAV = [
   ['#/panel', 'Panel'],
   ['#/eventos', 'Eventos'],
   ['#/pedidos', 'Pedidos'],
+  ['#/descuentos', 'Descuentos'],
   ['#/incidencias', 'Incidencias'],
   ['#/dominios', 'Dominios'],
   ['#/email', 'Email'],
@@ -60,6 +62,8 @@ function App() {
           <Domains me={me} />
         ) : hash.startsWith('#/email') ? (
           <Email />
+        ) : hash.startsWith('#/descuentos') ? (
+          <Discounts />
         ) : order ? (
           <OrderView orderId={order[1]!} />
         ) : hash.startsWith('#/pedidos') ? (

@@ -1,12 +1,13 @@
 import { randomBytes } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
-import { pool } from '../db.js';
+import { pool, withTransaction } from '../db.js';
 import { HttpError } from '../errors.js';
 import { enqueueEmail } from '../queue.js';
 import { refundOrder, type RefundReason } from '../orders/refunds.js';
 import { resolveAdminTenant } from '../tenants/resolve.js';
 
 export const EMAIL_PROVIDERS = ['smtp', 'sendgrid', 'mailgun', 'ses', 'postmark'] as const;
+const DISCOUNT_TYPES = ['percentage', 'fixed'] as const;
 
 async function adminOf(req: FastifyRequest) {
   const tenant = await resolveAdminTenant(req);
@@ -40,6 +41,74 @@ export async function adminRoutes(app: FastifyInstance) {
   app.get('/api/admin/me', async (req) => {
     const t = await adminOf(req);
     return { id: t.id, slug: t.slug, name: t.name };
+  });
+
+  app.get('/api/admin/discount-codes', async (req) => {
+    const t = await adminOf(req);
+    const r = await pool.query(
+      `SELECT d.id, d.code, d.event_id, e.title AS event_title, d.discount_type, d.discount_value,
+              d.expires_at, d.max_uses, d.uses_count, d.created_at
+         FROM discount_codes d LEFT JOIN events e ON e.id = d.event_id
+        WHERE d.tenant_id = $1 ORDER BY d.created_at DESC`,
+      [t.id],
+    );
+    return r.rows;
+  });
+
+  app.post<{
+    Body: {
+      code: string;
+      event_id?: string | null;
+      discount_type: string;
+      discount_value: number;
+      expires_at: string;
+      max_uses: number;
+    };
+  }>('/api/admin/discount-codes', async (req, reply) => {
+    const t = await adminOf(req);
+    const body = req.body ?? ({} as never);
+    const code = typeof body.code === 'string' ? body.code.replace(/\s+/g, '').toUpperCase() : '';
+    if (body.event_id !== undefined && body.event_id !== null && typeof body.event_id !== 'string') {
+      throw new HttpError(400, 'el evento del descuento no es válido');
+    }
+    const eventId = typeof body.event_id === 'string' && body.event_id.trim() ? body.event_id.trim() : null;
+
+    if (!code || code.length > 64) throw new HttpError(400, 'indica un código de descuento válido');
+    if (!DISCOUNT_TYPES.includes(body.discount_type as (typeof DISCOUNT_TYPES)[number])) {
+      throw new HttpError(400, 'el tipo de descuento no es válido');
+    }
+    if (!Number.isSafeInteger(body.discount_value) ||
+        (body.discount_type === 'percentage' && (body.discount_value < 1 || body.discount_value > 100)) ||
+        (body.discount_type === 'fixed' && (body.discount_value < 1 || body.discount_value > 2_147_483_647))) {
+      throw new HttpError(400, 'el valor del descuento no es válido');
+    }
+    if (!Number.isSafeInteger(body.max_uses) || body.max_uses < 1 || body.max_uses > 2_147_483_647) {
+      throw new HttpError(400, 'el máximo de usos debe ser un entero positivo');
+    }
+    if (typeof body.expires_at !== 'string' || !body.expires_at) {
+      throw new HttpError(400, 'indica una fecha de caducidad válida');
+    }
+    const expiresAt = new Date(body.expires_at);
+    if (Number.isNaN(expiresAt.getTime())) throw new HttpError(400, 'indica una fecha de caducidad válida');
+    if (eventId) {
+      const event = await pool.query('SELECT id FROM events WHERE id = $1 AND tenant_id = $2', [eventId, t.id]);
+      if (!event.rows[0]) throw new HttpError(400, 'evento no encontrado para este promotor');
+    }
+
+    try {
+      const result = await pool.query(
+        `INSERT INTO discount_codes (tenant_id, event_id, code, discount_type, discount_value, expires_at, max_uses)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         RETURNING id, code, event_id, discount_type, discount_value, expires_at, max_uses, uses_count, created_at`,
+        [t.id, eventId, code, body.discount_type, body.discount_value, expiresAt, body.max_uses],
+      );
+      return reply.code(201).send(result.rows[0]);
+    } catch (err) {
+      if ((err as { code?: string }).code === '23505') {
+        throw new HttpError(409, 'ese código de descuento ya existe');
+      }
+      throw err;
+    }
   });
 
   app.get('/api/admin/domains', async (req) => {
@@ -174,7 +243,7 @@ export async function adminRoutes(app: FastifyInstance) {
     );
     if (!o.rows[0]) throw new HttpError(404, 'pedido no encontrado');
     const tickets = await pool.query(
-      `SELECT id, kind, seat_id, pass_type_id, price_cents, fee_cents, status, checked_in_at
+      `SELECT id, kind, seat_id, pass_type_id, price_cents, fee_cents, status, checked_in_at, holder_name
          FROM tickets WHERE order_id = $1 ORDER BY id`,
       [req.params.id],
     );
@@ -184,6 +253,51 @@ export async function adminRoutes(app: FastifyInstance) {
     );
     return { ...o.rows[0], tickets: tickets.rows, refunds: refunds.rows };
   });
+
+  app.patch<{ Params: { id: string }; Body: { holder_name: string } }>(
+    '/api/admin/tickets/:id/holder',
+    async (req) => {
+      const t = await adminOf(req);
+      const holderName = typeof req.body?.holder_name === 'string' ? req.body.holder_name.trim() : '';
+      const holderNameLength = [...holderName].length;
+      if (holderNameLength < 3 || holderNameLength > 80) {
+        throw new HttpError(400, 'el nombre del titular debe tener entre 3 y 80 caracteres');
+      }
+
+      return withTransaction(async (db) => {
+        const ticketResult = await db.query<{
+          id: string;
+          status: string;
+          event_started: boolean;
+        }>(
+          `SELECT t.id, t.status, e.starts_at <= now() AS event_started
+             FROM tickets t
+             JOIN orders o ON o.id = t.order_id
+             JOIN events e ON e.id = t.event_id
+            WHERE t.id = $1 AND o.tenant_id = $2
+            FOR UPDATE OF t`,
+          [req.params.id, t.id],
+        );
+        const ticket = ticketResult.rows[0];
+        if (!ticket) throw new HttpError(404, 'entrada no encontrada');
+        if (ticket.status !== 'valid') {
+          throw new HttpError(409, 'solo se puede cambiar el titular de una entrada válida');
+        }
+        if (ticket.event_started) throw new HttpError(409, 'el evento ya ha empezado');
+
+        const updated = await db.query<{ id: string; holder_name: string }>(
+          `UPDATE tickets t SET holder_name = $1
+             FROM orders o, events e
+            WHERE t.id = $2 AND o.id = t.order_id AND o.tenant_id = $3
+              AND e.id = t.event_id AND t.status = 'valid' AND e.starts_at > now()
+            RETURNING t.id, t.holder_name`,
+          [holderName, req.params.id, t.id],
+        );
+        if (!updated.rows[0]) throw new HttpError(409, 'el evento ya ha empezado');
+        return { ticket_id: updated.rows[0].id, holder_name: updated.rows[0].holder_name };
+      });
+    },
+  );
 
   app.post<{ Params: { id: string }; Body: { reason: RefundReason; ticket_ids?: string[] } }>(
     '/api/admin/orders/:id/refunds',
