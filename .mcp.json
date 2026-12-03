@@ -1,0 +1,24 @@
+{
+	"mcpServers": {
+		"github": {
+			"type": "http",
+			"url": "https://api.githubcopilot.com/mcp/",
+			"tools": [
+				"*"
+			]
+		},
+		"teatralia": {
+			"type": "stdio",
+			"command": "node",
+			"args": [
+				"/workspaces/github-copilot-equipos-201/teatralia/tools/mcp-teatralia/server.ts"
+			],
+			"tools": [
+				"*"
+			],
+			"env": {
+				"DATABASE_URL": "${DATABASE_URL}"
+			}
+		}
+	}
+}
